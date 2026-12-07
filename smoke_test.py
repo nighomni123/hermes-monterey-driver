@@ -10,6 +10,17 @@ def call(name, arguments=None):
     return "tools/call", {"name": name, "arguments": arguments or {}}
 
 
+def run_requests(binary, requests, *flags):
+    wire = "".join(
+        json.dumps({"jsonrpc": "2.0", "id": index, "method": method, "params": params}) + "\n"
+        for index, (method, params) in enumerate(requests)
+    )
+    run = subprocess.run(
+        [binary, "mcp", *flags], input=wire, text=True, capture_output=True, check=True, timeout=15
+    )
+    return {reply["id"]: reply["result"] for reply in map(json.loads, run.stdout.splitlines())}
+
+
 def main():
     binary = Path(sys.argv[1]).expanduser().resolve()
     requests = [
@@ -19,14 +30,7 @@ def main():
         call("list_windows"),
         call("get_window_state", {"window_id": 0, "pid": 1}),
     ]
-    wire = "".join(
-        json.dumps({"jsonrpc": "2.0", "id": index, "method": method, "params": params}) + "\n"
-        for index, (method, params) in enumerate(requests)
-    )
-    run = subprocess.run(
-        [binary, "mcp"], input=wire, text=True, capture_output=True, check=True, timeout=15
-    )
-    replies = {reply["id"]: reply["result"] for reply in map(json.loads, run.stdout.splitlines())}
+    replies = run_requests(binary, requests)
     assert replies[0]["protocolVersion"] == "2025-03-26"
     names = {tool["name"] for tool in replies[1]["tools"]}
     assert {"list_windows", "get_window_state", "click", "type_text"} <= names
@@ -34,7 +38,16 @@ def main():
     assert health["schema_version"] == 1 and health["overall"] in {"ok", "degraded"}
     assert isinstance(replies[3]["structuredContent"]["windows"], list)
     assert replies[4]["isError"] and replies[4]["structuredContent"]["code"] == "stale"
-    print("Monterey driver handshake, health report, window discovery and stale-target check passed.")
+
+    direct = run_requests(binary, requests + [call("type_text")], "--direct")
+    definitions = {tool["name"]: tool for tool in direct[1]["tools"]}
+    assert definitions["type_text"]["description"]
+    assert set(definitions["type_text"]["inputSchema"]["required"]) == {
+        "pid", "window_id", "delivery_mode", "text",
+    }
+    assert json.loads(direct[2]["content"][0]["text"])["schema_version"] == 1
+    assert direct[5]["isError"] and direct[5]["structuredContent"]["code"] == "invalid_arguments"
+    print("Monterey driver MCP checks passed for Hermes and direct clients.")
 
 
 if __name__ == "__main__":
